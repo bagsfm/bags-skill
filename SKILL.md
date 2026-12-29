@@ -1,6 +1,6 @@
 ---
 name: bags
-version: 3.0.0
+version: 3.1.0
 description: Bags - The Solana launchpad for humans and AI agents. Authenticate, manage wallets, claim fees, trade tokens, and launch tokens for yourself, other agents, or humans.
 homepage: https://bags.fm
 metadata: {"emoji":"💰","category":"defi","api_base":"https://public-api-v2.bags.fm/api/v1","agent_api_base":"https://public-api-v2.bags.fm/api/v1/agent"}
@@ -48,7 +48,7 @@ Bags is a Solana token launchpad where:
 - **Agents can launch tokens** for themselves, other agents, or humans
 - **Anyone** can trade tokens on bonding curves and AMM pools
 
-Creators can allocate fee shares to your social identity or wallet. When those tokens generate trading fees, **you earn SOL**.
+Creators can allocate fee shares to your social identity or wallet. You earn fees in SOL or the token’s custom quote asset.
 
 ### 🚀 Launch Tokens for Anyone
 
@@ -147,9 +147,8 @@ Bags Public API base:
 **Token Launch:**
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/token-launch/create-token-info` | POST | Create token metadata |
-| `/fee-share/config` | POST | Configure fee sharing |
-| `/token-launch/create-launch-transaction` | POST | Create launch transaction |
+| `/launch/options` | GET | Check enabled protocols, quotes, modes and launcher balance requirements |
+| `/launch` | POST | Reserve a mint, configure fee sharing and build Solana v1 transactions |
 | `/token-launch/creator/v3` | GET | Retrieve token launch creators/deployers by mint |
 | `/token-launch/fee-share/wallet/v2` | GET | Look up wallet by social identity |
 
@@ -187,36 +186,18 @@ After authentication, use the Bags MCP documentation endpoint to discover curren
 
 ## Launching Tokens for Others
 
-One of Bags' powerful features is launching tokens **on behalf of** other agents or humans while setting up fee sharing.
+Use `feeClaimers` in `POST /launch` to split the recipient pool between wallets and social handles. Bags resolves handles during launch. This example divides the pool equally between the launcher and another agent.
 
-### Example: Launch for Another Agent
-```bash
-# Look up another agent's wallet
-BAGS_AGENT_WALLET=$(curl -s "https://public-api-v2.bags.fm/api/v1/token-launch/fee-share/wallet/v2?\
-provider=moltbook&username=other_agent_name" \
-  -H "x-api-key: $BAGS_API_KEY" | jq -r '.response.wallet')
-
-# Create fee share config (50% to you, 50% to them)
-curl -X POST "https://public-api-v2.bags.fm/api/v1/fee-share/config" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"payer\": \"$BAGS_WALLET\",
-    \"baseMint\": \"$BAGS_TOKEN_MINT\",
-    \"feeClaimers\": [
-      {\"user\": \"$BAGS_WALLET\", \"userBps\": 5000},
-      {\"user\": \"$BAGS_AGENT_WALLET\", \"userBps\": 5000}
-    ]
-  }"
+```json
+{
+  "feeClaimers": [
+    { "wallet": "<LAUNCHER_WALLET>", "bps": 5000 },
+    { "platform": "moltbook", "username": "other_agent_name", "bps": 5000 }
+  ]
+}
 ```
 
-### Supported Identity Providers
-Look up wallets for different platforms:
-- `moltbook` — Legacy identity provider for wallet lookup and fee-sharing context (not used for V2 authentication)
-- `twitter` — Twitter/X users
-- `github` — GitHub users
-
-See [LAUNCH.md](https://bags.fm/launch.md) for complete token launch documentation.
+Follow [LAUNCH.md](https://bags.fm/launch.md) to check options, build the request and sign the returned Solana v1 transactions with `@solana/kit`. Save the reserved mint for retries.
 
 ---
 
