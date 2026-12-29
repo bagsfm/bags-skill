@@ -86,6 +86,7 @@ if (plan.transactions.at(-1)?.kind !== 'launch') throw new Error('Missing launch
 for (const stage of plan.transactions) {
   const tx = getTransactionDecoder().decode(Buffer.from(stage.transaction, 'base64'));
   const hash = createHash('sha256').update(tx.messageBytes).digest('hex');
+  // requiredSigners lists only the missing signatures. Bags has already signed.
   if (stage.format !== 'v1' || tx.messageBytes[0] !== 0x81 || stage.encoding !== 'base64' || hash !== stage.messageSha256 ||
       stage.requiredSigners.length !== 1 || stage.requiredSigners[0] !== wallet ||
       tx.signatures[wallet] !== null) throw new Error('Unexpected launch message or signer');
@@ -96,28 +97,36 @@ for (const stage of plan.transactions) {
   const signature = getSignatureFromTransaction(signed);
   console.log(stage.id, signature);
 
-  for (;;) {
+  let canRelay = true;
+  for (let poll = 0; ; poll++) {
+    if (poll === 90) throw new Error(`Confirmation timed out. Check the signature before resuming: ${signature}`);
     const expired = await rpc.getBlockHeight({ commitment: 'confirmed' }).send() > BigInt(stage.lifetime.lastValidBlockHeight);
-    if (!expired) {
-      const sent = await post('/solana/send-transaction', { transaction, encoding: 'base64' });
+    if (expired) canRelay = false;
+    if (canRelay) {
+      const sent = await post('/solana/send-transaction', { transaction, encoding: 'base64' }).catch(error => {
+        if (poll === 0) throw error;
+        // A previous submission may have landed even if this resend was rejected.
+        canRelay = false;
+        return null;
+      });
       if (sent !== null && sent !== signature) throw new Error('Unexpected signature');
-      await wait(2000);
     }
+    await wait(2000);
     const { value: [status] } = await rpc.getSignatureStatuses([signature]).send();
     if (status?.err) throw new Error(`Transaction failed: ${signature}`);
     if (['confirmed', 'finalized'].includes(status?.confirmationStatus)) break;
-    if (expired) throw new Error('Blockhash expired. Check the signature before resuming.');
+    if (expired && !status) throw new Error('Blockhash expired. Check the signature before resuming.');
   }
 }
 console.log(`Launched https://bags.fm/${mint}`);
 ```
 
-For an existing metadata document, replace `imageUrl` with `metadataUri`. To upload a local image (PNG, JPEG, GIF or WebP, up to 10 MB), remove `imageUrl` and replace the `const plan` line with this multipart request. Match the file name and MIME type to your image.
+For an existing metadata document, replace `imageUrl` with `metadataUri`. To upload a local image (PNG, JPEG, GIF or WebP, up to 10 MB), save `coin.png` next to `launch.mjs`, remove `imageUrl` and replace the `const plan` line with this multipart request. Match the file name and MIME type to your image.
 
 ```javascript
 const form = new FormData();
 form.append('payload', JSON.stringify(request));
-form.append('image', new Blob([readFileSync('coin.png')], { type: 'image/png' }), 'coin.png');
+form.append('image', new Blob([readFileSync(new URL('./coin.png', import.meta.url))], { type: 'image/png' }), 'coin.png');
 const plan = await post('/launch', form);
 ```
 
