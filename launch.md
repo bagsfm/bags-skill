@@ -57,6 +57,18 @@ const request = {
 };
 if (tokenMint !== undefined) request.tokenMint = address(tokenMint);
 
+function getRelayRetryAt(retryAfter, resetTime) {
+  // Retry-After can be a delay. Bags resetTime is always an absolute time.
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) return Date.now() + Number(retryAfter) * 1000;
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return date;
+  }
+  if (typeof resetTime === 'number') return resetTime * 1000;
+  if (typeof resetTime !== 'string') return 0;
+  return /^\d+$/.test(resetTime) ? Number(resetTime) * 1000 : Date.parse(resetTime) || 0;
+}
+
 async function post(path, payload) {
   const headers = { 'x-api-key': creds.api_key };
   const multipart = payload instanceof FormData;
@@ -69,7 +81,7 @@ async function post(path, payload) {
     if (body?.tokenMint) console.error('Reserved mint:', body.tokenMint);
     const error = new Error(`${body?.errorCode ?? res.status}: ${body?.response ?? body?.error ?? res.statusText}`);
     error.status = res.status;
-    error.retryAfter = res.headers.get('Retry-After') ?? body?.resetTime;
+    error.retryAt = getRelayRetryAt(res.headers.get('Retry-After'), body?.resetTime);
     throw error;
   }
   return body.response;
@@ -106,11 +118,9 @@ for (const stage of plan.transactions) {
           if (poll === 0) throw error;
           // A previous submission may have landed. Keep checking its signature.
           relayAt = Infinity;
-        } else if (error.retryAfter) {
+        } else {
           // Continue polling while the relay asks us to wait.
-          relayAt = /^\d+$/.test(error.retryAfter)
-            ? Date.now() + Number(error.retryAfter) * 1000
-            : Date.parse(error.retryAfter) || 0;
+          relayAt = error.retryAt ?? 0;
         }
         return null;
       });
