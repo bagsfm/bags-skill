@@ -63,16 +63,14 @@ async function post(path, payload) {
   if (!multipart) headers['Content-Type'] = 'application/json';
   const res = await fetch('https://public-api-v2.bags.fm/api/v1' + path, {
     method: 'POST', headers, body: multipart ? payload : JSON.stringify(payload),
-  }).catch(error => {
-    if (path === '/solana/send-transaction') return null;
-    throw error;
   });
-  // A lost reply or 5xx can mean the signed transaction is already on chain.
-  if (!res || (path === '/solana/send-transaction' && res.status >= 500)) return null;
-  const body = await res.json();
-  if (!res.ok || !body.success) {
-    if (body.tokenMint) console.error('Reserved mint:', body.tokenMint);
-    throw new Error(`${body.errorCode ?? res.status}: ${body.response ?? body.error}`);
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body?.success) {
+    if (body?.tokenMint) console.error('Reserved mint:', body.tokenMint);
+    const error = new Error(`${body?.errorCode ?? res.status}: ${body?.response ?? body?.error ?? res.statusText}`);
+    error.status = res.status;
+    error.retryAfter = res.headers.get('Retry-After') ?? body?.resetTime;
+    throw error;
   }
   return body.response;
 }
@@ -97,16 +95,23 @@ for (const stage of plan.transactions) {
   const signature = getSignatureFromTransaction(signed);
   console.log(stage.id, signature);
 
-  let canRelay = true;
+  let relayAt = 0;
   for (let poll = 0; ; poll++) {
     if (poll === 90) throw new Error(`Confirmation timed out. Check the signature before resuming: ${signature}`);
     const expired = await rpc.getBlockHeight({ commitment: 'confirmed' }).send() > BigInt(stage.lifetime.lastValidBlockHeight);
-    if (expired) canRelay = false;
-    if (canRelay) {
+    if (expired) relayAt = Infinity;
+    if (Date.now() >= relayAt) {
       const sent = await post('/solana/send-transaction', { transaction, encoding: 'base64' }).catch(error => {
-        if (poll === 0) throw error;
-        // A previous submission may have landed even if this resend was rejected.
-        canRelay = false;
+        if (error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status)) {
+          if (poll === 0) throw error;
+          // A previous submission may have landed. Keep checking its signature.
+          relayAt = Infinity;
+        } else if (error.retryAfter) {
+          // Continue polling while the relay asks us to wait.
+          relayAt = /^\d+$/.test(error.retryAfter)
+            ? Date.now() + Number(error.retryAfter) * 1000
+            : Date.parse(error.retryAfter) || 0;
+        }
         return null;
       });
       if (sent !== null && sent !== signature) throw new Error('Unexpected signature');
