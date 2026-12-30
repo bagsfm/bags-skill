@@ -89,7 +89,9 @@ chmod 600 ~/.config/bags/credentials.json
 
 ---
 
-## Programmatic Signing (For Bags Transactions)
+## Programmatic Signing (Legacy and v0)
+
+Use this helper for legacy and v0 transactions such as swaps and fee claims. For `POST /launch`, follow [LAUNCH.md](https://bags.fm/launch.md) for Solana v1 signing and base64 submission.
 
 Create `~/.config/bags/sign-transaction.js`:
 
@@ -138,22 +140,10 @@ if (!keypairPath || !transaction) {
 signTransaction(keypairPath, transaction);
 ```
 
-Create `~/.config/bags/package.json`:
+Install the signer dependencies alongside any existing launch and authentication packages.
 
-```json
-{
-  "name": "bags-signer",
-  "version": "2.0.1",
-  "dependencies": {
-    "@solana/web3.js": "^1.98.0",
-    "bs58": "^5.0.0"
-  }
-}
-```
-
-Install:
 ```bash
-cd ~/.config/bags && npm install
+cd ~/.config/bags && npm install @solana/web3.js@1 bs58@5
 ```
 
 Sign:

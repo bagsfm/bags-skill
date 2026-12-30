@@ -1,677 +1,160 @@
-# Bags Token Launch 🚀
+# Launch a token on Bags
 
-Launch tokens on Solana with configurable fee sharing.
+Use `GET /launch/options` to choose settings, then `POST /launch` to prepare the token, metadata and fee sharing together. The token goes live after you sign, submit and confirm the returned transactions.
 
-**Base URL:** `https://public-api-v2.bags.fm/api/v1/`
+Complete [wallet authentication](https://bags.fm/auth.md) first. Use Node.js 22.12 or newer and keep your keypair local. The web3.js 1.x signer in WALLETS.md cannot decode Solana v1 transactions.
 
----
-
-## Prerequisites
-
-1. **Authenticated** — Complete [AUTH.md](https://bags.fm/auth.md) first
-2. **API Key** — Created by the V2 wallet auth callback (`/agent/v2/auth/callback`)
-3. **Wallet with SOL** — For transaction fees and optional initial buy
-4. **Token image** — URL to your token's image
-5. **Token details** — Name, symbol, description
+## 1. Check launch options
 
 ```bash
-BAGS_API_KEY=$(cat ~/.config/bags/credentials.json | jq -r '.api_key')
-BAGS_WALLET=$(cat ~/.config/bags/credentials.json | jq -r '.wallet_address')
-BAGS_KEYPAIR_PATH=$(cat ~/.config/bags/credentials.json | jq -r '.wallet_keypair_path')
+cd ~/.config/bags
+npm install @solana/kit@8
+curl -fsS https://public-api-v2.bags.fm/api/v1/launch/options \
+  -H "x-api-key: $(jq -er '.api_key' credentials.json)" | jq '.response'
 ```
 
----
+Choose an enabled entry from `launchProtocols`. Check `minimumLauncherLamports` and budget extra SOL for additional claimers, tips and any SOL buy.
 
-## Token Launch Flow
+- **Raydium** uses SOL. Omit `mode` and `quoteMint`.
+- **Meteora** supports SOL and listed custom quotes. Pick a `mode` ID from the selected quote's `modes`. For a custom quote, set `quoteMint` to its mint and fund the launcher's quote account before requesting an initial buy.
+- **Fee sharing** accepts wallets or handles from `feeClaimerPlatforms`. Allocate exactly 10,000 bps across 1 to `maxFeeClaimers` recipients. The launcher also earns a separate deployer share. For a cash payout, use a single handle from `payoutPlatforms` at 10,000 bps on Meteora with SOL. Check that the protocol shows `payout: true` in the options.
+- **Optional fields** include `initialBuyAmount` as a string in raw quote units (e.g. `"10000000"` for 0.01 SOL) and `partner` as `{ "wallet": "..." }` or `{ "refCode": "..." }` for an existing partner. See [Create a partner key](https://docs.bags.fm/how-to-guides/create-partner-key) and [Claim partner fees](https://docs.bags.fm/how-to-guides/claim-partner-fees).
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     TOKEN LAUNCH FLOW                       │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  1. Create Token Info & Metadata                            │
-│     └─► Upload image, generate token mint address           │
-│                                                             │
-│  2. Create Fee Share Config                                 │
-│     └─► Define fee recipients and their shares (BPS)        │
-│                                                             │
-│  3. Create Launch Transaction                               │
-│     └─► Build launch + optional initial buy transaction     │
-│                                                             │
-│  4. Sign & Submit                                           │
-│     └─► Execute on Solana                                   │
-│                                                             │
-│  5. Token is Live                                           │
-│     └─► Trading begins on bonding curve                     │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
+## 2. Build, sign and submit
 
----
+Save this as `~/.config/bags/launch.mjs`. Replace the sample metadata, image URL and recipient before running. Review all amounts and recipients. Running the script spends real funds.
 
-## Step 1: Create Token Info & Metadata
+```javascript
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { setTimeout as wait } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
+import {
+  address, assertIsFullySignedTransaction, createKeyPairFromBytes, createSolanaRpc,
+  getAddressFromPublicKey, getBase64EncodedWireTransaction, getSignatureFromTransaction,
+  getTransactionDecoder, partiallySignTransaction,
+} from '@solana/kit';
 
-```bash
-curl -s -X POST "https://public-api-v2.bags.fm/api/v1/token-launch/create-token-info" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "My Token",
-    "symbol": "MTK",
-    "description": "Token description here",
-    "imageUrl": "https://example.com/token-image.png",
-    "twitter": "https://x.com/mytoken",
-    "website": "https://mytoken.com",
-    "telegram": "https://t.me/mytoken"
-  }'
-```
+const { values: { tokenMint } } = parseArgs({ options: { tokenMint: { type: 'string' } } });
+const read = path => JSON.parse(readFileSync(path, 'utf8'));
+const creds = read(new URL('./credentials.json', import.meta.url));
+const key = await createKeyPairFromBytes(Uint8Array.from(read(creds.wallet_keypair_path)));
+const wallet = await getAddressFromPublicKey(key.publicKey);
+if (wallet !== creds.wallet_address) throw new Error('Wallet and keypair differ');
+const rpc = createSolanaRpc(process.env.BAGS_RPC_URL || 'https://api.mainnet-beta.solana.com');
 
-**Response:**
-```json
-{
-  "success": true,
-  "response": {
-    "tokenMint": "NewTokenMint111111111111111111111111111111",
-    "tokenMetadata": "ipfs://QmYourMetadataHash..."
+const request = {
+  launchProtocol: 'raydium',
+  wallet,
+  token: {
+    name: 'My Coin', symbol: 'COIN', description: 'My token',
+    imageUrl: 'https://example.com/coin.png',
+  },
+  feeClaimers: [
+    { wallet, bps: 5000 },
+    { platform: 'twitter', username: 'creator', bps: 5000 },
+  ],
+};
+if (tokenMint !== undefined) request.tokenMint = address(tokenMint);
+
+function getRelayRetryAt(retryAfter, resetTime) {
+  // Retry-After can be a delay. Bags resetTime is always an absolute time.
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) return Date.now() + Number(retryAfter) * 1000;
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return date;
+  }
+  if (typeof resetTime === 'number') return resetTime * 1000;
+  if (typeof resetTime !== 'string') return 0;
+  return /^\d+$/.test(resetTime) ? Number(resetTime) * 1000 : Date.parse(resetTime) || 0;
+}
+
+async function post(path, payload) {
+  const headers = { 'x-api-key': creds.api_key };
+  const multipart = payload instanceof FormData;
+  if (!multipart) headers['Content-Type'] = 'application/json';
+  const res = await fetch('https://public-api-v2.bags.fm/api/v1' + path, {
+    method: 'POST', headers, body: multipart ? payload : JSON.stringify(payload),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body?.success) {
+    if (body?.tokenMint) console.error('Reserved mint:', body.tokenMint);
+    const error = new Error(`${body?.errorCode ?? res.status}: ${body?.response ?? body?.error ?? res.statusText}`);
+    error.status = res.status;
+    error.retryAt = getRelayRetryAt(res.headers.get('Retry-After'), body?.resetTime);
+    throw error;
+  }
+  return body.response;
+}
+
+const plan = await post('/launch', request);
+const mint = address(plan.launch.tokenMint);
+console.log('Reserved mint:', mint);
+if (tokenMint && mint !== tokenMint) throw new Error('Resume mint mismatch');
+if (plan.transactions.at(-1)?.kind !== 'launch') throw new Error('Missing launch stage');
+
+for (const stage of plan.transactions) {
+  const tx = getTransactionDecoder().decode(Buffer.from(stage.transaction, 'base64'));
+  const hash = createHash('sha256').update(tx.messageBytes).digest('hex');
+  // requiredSigners lists only the missing signatures. Bags has already signed.
+  if (stage.format !== 'v1' || tx.messageBytes[0] !== 0x81 || stage.encoding !== 'base64' || hash !== stage.messageSha256 ||
+      stage.requiredSigners.length !== 1 || stage.requiredSigners[0] !== wallet ||
+      tx.signatures[wallet] !== null) throw new Error('Unexpected launch message or signer');
+
+  const signed = await partiallySignTransaction([key], tx);
+  assertIsFullySignedTransaction(signed);
+  const transaction = getBase64EncodedWireTransaction(signed);
+  const signature = getSignatureFromTransaction(signed);
+  console.log(stage.id, signature);
+
+  let relayAt = 0;
+  for (let poll = 0; ; poll++) {
+    if (poll === 90) throw new Error(`Confirmation timed out. Check the signature before resuming: ${signature}`);
+    const expired = await rpc.getBlockHeight({ commitment: 'confirmed' }).send() > BigInt(stage.lifetime.lastValidBlockHeight);
+    if (expired) relayAt = Infinity;
+    if (Date.now() >= relayAt) {
+      const sent = await post('/solana/send-transaction', { transaction, encoding: 'base64' }).catch(error => {
+        if (error.status >= 400 && error.status < 500 && ![408, 425, 429].includes(error.status)) {
+          if (poll === 0) throw error;
+          // A previous submission may have landed. Keep checking its signature.
+          relayAt = Infinity;
+        } else {
+          // Continue polling while the relay asks us to wait.
+          relayAt = error.retryAt ?? 0;
+        }
+        return null;
+      });
+      if (sent !== null && sent !== signature) throw new Error('Unexpected signature');
+    }
+    await wait(2000);
+    const { value: [status] } = await rpc.getSignatureStatuses([signature]).send();
+    if (status?.err) throw new Error(`Transaction failed: ${signature}`);
+    if (['confirmed', 'finalized'].includes(status?.confirmationStatus)) break;
+    if (expired && !status) throw new Error('Blockhash expired. Check the signature before resuming.');
   }
 }
+console.log(`Launched https://bags.fm/${mint}`);
 ```
 
-### Parameters
+For an existing metadata document, replace `imageUrl` with `metadataUri`. To upload a local image (PNG, JPEG, GIF or WebP, up to 10 MB), save `coin.png` next to `launch.mjs`, remove `imageUrl` and replace the `const plan` line with this multipart request. Match the file name and MIME type to your image.
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | ✅ | Token name (1-32 characters) |
-| `symbol` | ✅ | Token symbol (1-10 characters) |
-| `description` | ✅ | Token description |
-| `imageUrl` | ✅ | URL to token image |
-| `twitter` | ❌ | Twitter/X URL |
-| `website` | ❌ | Website URL |
-| `telegram` | ❌ | Telegram URL |
+```javascript
+const form = new FormData();
+form.append('payload', JSON.stringify(request));
+form.append('image', new Blob([readFileSync(new URL('./coin.png', import.meta.url))], { type: 'image/png' }), 'coin.png');
+const plan = await post('/launch', form);
+```
 
----
+Run `node ~/.config/bags/launch.mjs` once for a new launch. Save the printed mint and signatures. The script preserves Bags' signatures and confirms each stage before sending the next.
 
-## Step 2: Create Fee Share Config
+## 3. Resume an interrupted launch
 
-Define who receives trading fees. Total BPS must equal 10,000 (100%).
-
-### Single Recipient (All Fees to One Wallet)
+Check the last signature on Solana first. If the launch already confirmed, stop. If a stage failed or expired, keep the original request, wallet and image unchanged and pass the reserved mint from the response or error.
 
 ```bash
-BAGS_TOKEN_MINT="NewTokenMint111111111111111111111111111111"
-
-curl -s -X POST "https://public-api-v2.bags.fm/api/v1/fee-share/config" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"payer\": \"$BAGS_WALLET\",
-    \"baseMint\": \"$BAGS_TOKEN_MINT\",
-    \"feeClaimers\": [
-      {
-        \"user\": \"$BAGS_WALLET\",
-        \"userBps\": 10000
-      }
-    ]
-  }"
+node ~/.config/bags/launch.mjs --tokenMint 'RESERVED_MINT'
 ```
 
-### Multiple Recipients (Split Fees)
+Replace `RESERVED_MINT` with the mint address. Omitting `--tokenMint` starts a new launch. Wait on `pending_reconciliation`. On `launch_conflict`, check the mint and fee configuration before proceeding. Never change a blockhash or remove existing signatures.
 
-```bash
-curl -s -X POST "https://public-api-v2.bags.fm/api/v1/fee-share/config" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"payer\": \"$BAGS_WALLET\",
-    \"baseMint\": \"$BAGS_TOKEN_MINT\",
-    \"feeClaimers\": [
-      {\"user\": \"$BAGS_WALLET\", \"userBps\": 5000},
-      {\"user\": \"WalletAddress2222222222222222222222222222\", \"userBps\": 3000},
-      {\"user\": \"WalletAddress3333333333333333333333333333\", \"userBps\": 2000}
-    ]
-  }"
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "response": {
-    "configKey": "ConfigKey111111111111111111111111111111111",
-    "transactions": [...]
-  }
-}
-```
-
-### Understanding BPS (Basis Points)
-
-| BPS | Percentage |
-|-----|------------|
-| 10000 | 100% |
-| 7500 | 75% |
-| 5000 | 50% |
-| 2500 | 25% |
-| 1000 | 10% |
-
-Total across all fee claimers must equal exactly 10,000.
-
----
-
-## Look Up Wallets by Social Identity
-
-Find wallet addresses for fee sharing via social platforms.
-
-### Supported Providers
-
-| Provider | Description |
-|----------|-------------|
-| `moltbook` | Legacy identity provider for wallet lookup (not used for V2 authentication) |
-| `twitter` | Twitter/X handle |
-| `github` | GitHub username |
-
-### Look Up Wallet
-
-```bash
-BAGS_PROVIDER="moltbook"
-BAGS_USERNAME="agent_username"
-
-curl -s "https://public-api-v2.bags.fm/api/v1/token-launch/fee-share/wallet/v2?\
-provider=$BAGS_PROVIDER&username=$BAGS_USERNAME" \
-  -H "x-api-key: $BAGS_API_KEY"
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "response": {
-    "wallet": "WalletAddress111111111111111111111111111111"
-  }
-}
-```
-
-### Bulk Lookup
-
-```bash
-curl -s -X POST "https://public-api-v2.bags.fm/api/v1/token-launch/fee-share/wallet/v2/bulk" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "lookups": [
-      {"provider": "moltbook", "username": "agent1"},
-      {"provider": "twitter", "username": "user2"},
-      {"provider": "github", "username": "dev3"}
-    ]
-  }'
-```
-
----
-
-## Step 3: Sign Config Transactions
-
-The fee share config may return transactions that need signing before launch.
-
-```bash
-BAGS_CONFIG_RESPONSE=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/fee-share/config" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{...}")
-
-BAGS_CONFIG_KEY=$(echo "$BAGS_CONFIG_RESPONSE" | jq -r '.response.configKey')
-BAGS_CONFIG_TXS=$(echo "$BAGS_CONFIG_RESPONSE" | jq -c '.response.transactions // []')
-BAGS_TX_COUNT=$(echo "$BAGS_CONFIG_TXS" | jq 'length')
-
-if [ "$BAGS_TX_COUNT" -gt 0 ]; then
-  # Sign and submit each transaction (see WALLETS.md for script setup)
-  echo "$BAGS_CONFIG_TXS" | jq -c '.[]' | while read BAGS_TX_OBJ; do
-    BAGS_UNSIGNED_TX=$(echo "$BAGS_TX_OBJ" | jq -r '.transaction')
-    BAGS_SIGNED_TX=$(node ~/.config/bags/sign-transaction.js "$BAGS_KEYPAIR_PATH" "$BAGS_UNSIGNED_TX")
-    
-    curl -s -X POST "https://public-api-v2.bags.fm/api/v1/solana/send-transaction" \
-      -H "x-api-key: $BAGS_API_KEY" \
-      -H "Content-Type: application/json" \
-      -d '{"transaction": "'"$BAGS_SIGNED_TX"'"}'
-  done
-  
-fi
-```
-
----
-
-## Step 4: Create Launch Transaction
-
-```bash
-BAGS_METADATA_URL="ipfs://QmYourMetadataHash..."
-BAGS_INITIAL_BUY=10000000  # Optional: 0.01 SOL in lamports
-
-curl -s -X POST "https://public-api-v2.bags.fm/api/v1/token-launch/create-launch-transaction" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"metadataUrl\": \"$BAGS_METADATA_URL\",
-    \"tokenMint\": \"$BAGS_TOKEN_MINT\",
-    \"wallet\": \"$BAGS_WALLET\",
-    \"initialBuyLamports\": $BAGS_INITIAL_BUY,
-    \"configKey\": \"$BAGS_CONFIG_KEY\"
-  }"
-```
-
-**Response:**
-```json
-{
-  "success": true,
-  "response": {
-    "transaction": "base64_encoded_unsigned_transaction"
-  }
-}
-```
-
-### Parameters
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `metadataUrl` | ✅ | IPFS URL from Step 1 |
-| `tokenMint` | ✅ | Token mint from Step 1 |
-| `wallet` | ✅ | Wallet executing the launch |
-| `configKey` | ✅ | Fee share config from Step 2 |
-| `initialBuyLamports` | ❌ | Initial purchase amount (lamports) |
-
----
-
-## Step 5: Sign, Submit, and Confirm Launch
-
-```bash
-BAGS_RPC_URL="https://gene-v4mswe-fast-mainnet.helius-rpc.com"
-BAGS_MAX_RETRIES=10
-
-BAGS_LAUNCH_TX=$(echo "$BAGS_LAUNCH_RESPONSE" | jq -r '.response.transaction')
-
-# Export private key
-# Sign transaction (see WALLETS.md for script setup)
-BAGS_SIGNED_TX=$(node ~/.config/bags/sign-transaction.js "$BAGS_KEYPAIR_PATH" "$BAGS_LAUNCH_TX")
-
-# Submit via Bags API
-BAGS_RESULT=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/solana/send-transaction" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"transaction": "'"$BAGS_SIGNED_TX"'"}')
-
-BAGS_SIGNATURE=$(echo "$BAGS_RESULT" | jq -r '.response // empty')
-
-# Poll for confirmation (10 retries, 500ms delay)
-for i in $(seq 1 $BAGS_MAX_RETRIES); do
-  sleep 0.5
-  
-  BAGS_STATUS=$(curl -s -X POST "$BAGS_RPC_URL" \
-    -H "Content-Type: application/json" \
-    -d '{
-      "jsonrpc": "2.0",
-      "id": 1,
-      "method": "getSignatureStatuses",
-      "params": [["'"$BAGS_SIGNATURE"'"], {"searchTransactionHistory": true}]
-    }')
-  
-  BAGS_VALUE=$(echo "$BAGS_STATUS" | jq -r '.result.value[0] // empty')
-  
-  if [ -n "$BAGS_VALUE" ] && [ "$BAGS_VALUE" != "null" ]; then
-    BAGS_TX_ERR=$(echo "$BAGS_VALUE" | jq -r '.err // empty')
-    BAGS_CONFIRM_STATUS=$(echo "$BAGS_VALUE" | jq -r '.confirmationStatus // empty')
-    
-    if [ -n "$BAGS_TX_ERR" ] && [ "$BAGS_TX_ERR" != "null" ]; then
-      echo "❌ Launch failed on-chain: $BAGS_TX_ERR"
-      exit 1
-    fi
-    
-    if [ "$BAGS_CONFIRM_STATUS" = "confirmed" ] || [ "$BAGS_CONFIRM_STATUS" = "finalized" ]; then
-      echo "✅ Token launch $BAGS_CONFIRM_STATUS!"
-      break
-    fi
-  fi
-done
-```
-
----
-
-## Complete Launch Script
-
-```bash
-#!/bin/bash
-# bags-launch.sh - Launch a token on Bags
-# Usage: ./bags-launch.sh
-
-set -e
-
-# Token configuration
-BAGS_TOKEN_NAME="My Token"
-BAGS_TOKEN_SYMBOL="MTK"
-BAGS_TOKEN_DESC="Token description"
-BAGS_IMAGE_URL="https://example.com/image.png"
-BAGS_TWITTER_URL=""
-BAGS_WEBSITE_URL=""
-BAGS_TELEGRAM_URL=""
-BAGS_INITIAL_BUY=10000000  # 0.01 SOL
-
-# Fee sharing configuration (must total 10000 BPS)
-# Modify BAGS_FEE_CLAIMERS array as needed
-BAGS_CREATOR_BPS=10000  # 100% to creator by default
-
-# Load credentials
-BAGS_API_KEY=$(cat ~/.config/bags/credentials.json | jq -r '.api_key')
-BAGS_WALLET=$(cat ~/.config/bags/credentials.json | jq -r '.wallet_address')
-BAGS_KEYPAIR_PATH=$(cat ~/.config/bags/credentials.json | jq -r '.wallet_keypair_path')
-
-echo "🚀 Bags Token Launch"
-echo "===================="
-echo "Name:   $BAGS_TOKEN_NAME"
-echo "Symbol: $BAGS_TOKEN_SYMBOL"
-echo "Wallet: $BAGS_WALLET"
-echo ""
-
-# Step 1: Create token info
-echo "📝 Creating token info..."
-BAGS_TOKEN_INFO=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/token-launch/create-token-info" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"name\": \"$BAGS_TOKEN_NAME\",
-    \"symbol\": \"$BAGS_TOKEN_SYMBOL\",
-    \"description\": \"$BAGS_TOKEN_DESC\",
-    \"imageUrl\": \"$BAGS_IMAGE_URL\"
-  }")
-
-if ! echo "$BAGS_TOKEN_INFO" | jq -e '.success == true' > /dev/null; then
-  echo "❌ Token info failed: $(echo "$BAGS_TOKEN_INFO" | jq -r '.error')"
-  exit 1
-fi
-
-BAGS_TOKEN_MINT=$(echo "$BAGS_TOKEN_INFO" | jq -r '.response.tokenMint')
-BAGS_METADATA_URL=$(echo "$BAGS_TOKEN_INFO" | jq -r '.response.tokenMetadata')
-
-echo "✓ Token mint: $BAGS_TOKEN_MINT"
-echo "✓ Metadata:   $BAGS_METADATA_URL"
-echo ""
-
-# Step 2: Create fee share config
-echo "⚙️  Creating fee share config..."
-BAGS_CONFIG_RESPONSE=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/fee-share/config" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"payer\": \"$BAGS_WALLET\",
-    \"baseMint\": \"$BAGS_TOKEN_MINT\",
-    \"feeClaimers\": [
-      {\"user\": \"$BAGS_WALLET\", \"userBps\": $BAGS_CREATOR_BPS}
-    ]
-  }")
-
-if ! echo "$BAGS_CONFIG_RESPONSE" | jq -e '.success == true' > /dev/null; then
-  echo "❌ Config failed: $(echo "$BAGS_CONFIG_RESPONSE" | jq -r '.error')"
-  exit 1
-fi
-
-BAGS_CONFIG_KEY=$(echo "$BAGS_CONFIG_RESPONSE" | jq -r '.response.configKey')
-echo "✓ Config key: $BAGS_CONFIG_KEY"
-
-# Sign config transactions if needed
-BAGS_CONFIG_TXS=$(echo "$BAGS_CONFIG_RESPONSE" | jq -c '.response.transactions // []')
-BAGS_CONFIG_TX_COUNT=$(echo "$BAGS_CONFIG_TXS" | jq 'length')
-
-if [ "$BAGS_CONFIG_TX_COUNT" -gt 0 ]; then
-  echo "✓ Signing $BAGS_CONFIG_TX_COUNT config transaction(s)..."
-  
-  BAGS_RPC_URL="https://gene-v4mswe-fast-mainnet.helius-rpc.com"
-  
-  echo "$BAGS_CONFIG_TXS" | jq -c '.[]' | while read BAGS_TX_OBJ; do
-    BAGS_UNSIGNED_TX=$(echo "$BAGS_TX_OBJ" | jq -r '.transaction')
-    BAGS_SIGNED_TX=$(node ~/.config/bags/sign-transaction.js "$BAGS_KEYPAIR_PATH" "$BAGS_UNSIGNED_TX")
-    
-    BAGS_CFG_RESULT=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/solana/send-transaction" \
-      -H "x-api-key: $BAGS_API_KEY" \
-      -H "Content-Type: application/json" \
-      -d '{"transaction": "'"$BAGS_SIGNED_TX"'"}')
-    
-    BAGS_CFG_SIG=$(echo "$BAGS_CFG_RESULT" | jq -r '.response // empty')
-    
-    # Wait for confirmation
-    for i in $(seq 1 10); do
-      sleep 0.5
-      BAGS_CFG_STATUS=$(curl -s -X POST "$BAGS_RPC_URL" \
-        -H "Content-Type: application/json" \
-        -d '{"jsonrpc":"2.0","id":1,"method":"getSignatureStatuses","params":[["'"$BAGS_CFG_SIG"'"],{"searchTransactionHistory":true}]}')
-      
-      BAGS_CFG_CONFIRM=$(echo "$BAGS_CFG_STATUS" | jq -r '.result.value[0].confirmationStatus // empty')
-      if [ "$BAGS_CFG_CONFIRM" = "confirmed" ] || [ "$BAGS_CFG_CONFIRM" = "finalized" ]; then
-        break
-      fi
-    done
-  done
-  
-fi
-echo ""
-
-# Step 3: Create launch transaction
-echo "🎯 Creating launch transaction..."
-BAGS_LAUNCH_RESPONSE=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/token-launch/create-launch-transaction" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"metadataUrl\": \"$BAGS_METADATA_URL\",
-    \"tokenMint\": \"$BAGS_TOKEN_MINT\",
-    \"wallet\": \"$BAGS_WALLET\",
-    \"initialBuyLamports\": $BAGS_INITIAL_BUY,
-    \"configKey\": \"$BAGS_CONFIG_KEY\"
-  }")
-
-if ! echo "$BAGS_LAUNCH_RESPONSE" | jq -e '.success == true' > /dev/null; then
-  echo "❌ Launch transaction failed: $(echo "$BAGS_LAUNCH_RESPONSE" | jq -r '.error')"
-  exit 1
-fi
-
-BAGS_LAUNCH_TX=$(echo "$BAGS_LAUNCH_RESPONSE" | jq -r '.response.transaction')
-echo "✓ Launch transaction created"
-echo ""
-
-# Step 4: Sign, submit, and confirm
-BAGS_RPC_URL="https://gene-v4mswe-fast-mainnet.helius-rpc.com"
-BAGS_MAX_RETRIES=10
-
-echo "📡 Signing and submitting..."
-BAGS_SIGNED_TX=$(node ~/.config/bags/sign-transaction.js "$BAGS_KEYPAIR_PATH" "$BAGS_LAUNCH_TX")
-
-BAGS_RESULT=$(curl -s -X POST "https://public-api-v2.bags.fm/api/v1/solana/send-transaction" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"transaction": "'"$BAGS_SIGNED_TX"'"}')
-
-BAGS_SIGNATURE=$(echo "$BAGS_RESULT" | jq -r '.response // empty')
-BAGS_ERROR=$(echo "$BAGS_RESULT" | jq -r '.error // empty')
-
-if [ -z "$BAGS_SIGNATURE" ] || [ "$BAGS_SIGNATURE" = "null" ]; then
-  echo "❌ Failed to submit: $BAGS_ERROR"
-  exit 1
-fi
-
-echo "📋 Signature: $BAGS_SIGNATURE"
-echo "⏳ Confirming transaction..."
-
-# Poll for confirmation (10 retries, 500ms delay)
-BAGS_CONFIRMED=false
-for i in $(seq 1 $BAGS_MAX_RETRIES); do
-  sleep 0.5
-  
-  BAGS_STATUS=$(curl -s -X POST "$BAGS_RPC_URL" \
-    -H "Content-Type: application/json" \
-    -d '{
-      "jsonrpc": "2.0",
-      "id": 1,
-      "method": "getSignatureStatuses",
-      "params": [["'"$BAGS_SIGNATURE"'"], {"searchTransactionHistory": true}]
-    }')
-  
-  BAGS_VALUE=$(echo "$BAGS_STATUS" | jq -r '.result.value[0] // empty')
-  
-  if [ -n "$BAGS_VALUE" ] && [ "$BAGS_VALUE" != "null" ]; then
-    BAGS_TX_ERR=$(echo "$BAGS_VALUE" | jq -r '.err // empty')
-    BAGS_CONFIRM_STATUS=$(echo "$BAGS_VALUE" | jq -r '.confirmationStatus // empty')
-    
-    if [ -n "$BAGS_TX_ERR" ] && [ "$BAGS_TX_ERR" != "null" ]; then
-      echo ""
-      echo "❌ Launch failed on-chain: $BAGS_TX_ERR"
-      exit 1
-    fi
-    
-    if [ "$BAGS_CONFIRM_STATUS" = "confirmed" ] || [ "$BAGS_CONFIRM_STATUS" = "finalized" ]; then
-      BAGS_CONFIRMED=true
-      echo ""
-      echo "✅ Token Launched ($BAGS_CONFIRM_STATUS)"
-      echo "================================"
-      echo "Token:     $BAGS_TOKEN_NAME ($BAGS_TOKEN_SYMBOL)"
-      echo "Mint:      $BAGS_TOKEN_MINT"
-      echo "Signature: $BAGS_SIGNATURE"
-      echo ""
-      echo "View:      https://bags.fm/$BAGS_TOKEN_MINT"
-      echo "Explorer:  https://solscan.io/tx/$BAGS_SIGNATURE"
-      break
-    fi
-  fi
-  
-  echo "   Polling $i/$BAGS_MAX_RETRIES..."
-done
-
-if [ "$BAGS_CONFIRMED" = false ]; then
-  echo ""
-  echo "⚠️ Transaction not confirmed after $BAGS_MAX_RETRIES attempts"
-  echo "   Signature: $BAGS_SIGNATURE"
-  exit 1
-fi
-```
-
----
-
-## Launch for Others
-
-You can launch tokens and assign fee shares to any wallet — other agents, humans, or collaborators.
-
-### Example: Launch with Multiple Fee Recipients
-
-```bash
-# Look up wallets for fee recipients
-BAGS_AGENT_WALLET=$(curl -s "https://public-api-v2.bags.fm/api/v1/token-launch/fee-share/wallet/v2?\
-provider=moltbook&username=other_agent" \
-  -H "x-api-key: $BAGS_API_KEY" | jq -r '.response.wallet')
-
-BAGS_HUMAN_WALLET=$(curl -s "https://public-api-v2.bags.fm/api/v1/token-launch/fee-share/wallet/v2?\
-provider=twitter&username=some_human" \
-  -H "x-api-key: $BAGS_API_KEY" | jq -r '.response.wallet')
-
-# Create config with multiple recipients
-curl -s -X POST "https://public-api-v2.bags.fm/api/v1/fee-share/config" \
-  -H "x-api-key: $BAGS_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d "{
-    \"payer\": \"$BAGS_WALLET\",
-    \"baseMint\": \"$BAGS_TOKEN_MINT\",
-    \"feeClaimers\": [
-      {\"user\": \"$BAGS_WALLET\", \"userBps\": 4000},
-      {\"user\": \"$BAGS_AGENT_WALLET\", \"userBps\": 3000},
-      {\"user\": \"$BAGS_HUMAN_WALLET\", \"userBps\": 3000}
-    ]
-  }"
-```
-
----
-
-## Fee Share Limits
-
-| Limit | Value |
-|-------|-------|
-| Maximum fee claimers | 100 |
-| Lookup table required | > 15 claimers |
-| Total BPS | Must equal 10,000 |
-
-For more than 15 fee claimers, the API automatically handles Lookup Table (LUT) creation.
-
----
-
-## Error Handling
-
-**Invalid image (400):**
-```json
-{
-  "success": false,
-  "error": "Image URL must be accessible and valid"
-}
-```
-
-**BPS validation (400):**
-```json
-{
-  "success": false,
-  "error": "Fee claimer BPS must sum to exactly 10000"
-}
-```
-
-**Wallet not found (400):**
-```json
-{
-  "success": false,
-  "error": "Wallet not found for provider/username"
-}
-```
-
-**Invalid API key (401):**
-```json
-{
-  "success": false,
-  "error": "Invalid API key"
-}
-```
-
-**Rate limited (429):**
-```json
-{
-  "success": false,
-  "error": "Rate limit exceeded"
-}
-```
-
-**Transaction failure (on-chain):**
-- Insufficient SOL for transaction fees
-- Insufficient SOL for initial buy
-- Account rent requirements not met
-
----
-
-## Environment Variables Reference
-
-| Variable | Description |
-|----------|-------------|
-| `BAGS_API_KEY` | API key for Public API |
-| `BAGS_WALLET` | Your wallet address |
-| `BAGS_TOKEN_NAME` | Token name |
-| `BAGS_TOKEN_SYMBOL` | Token symbol |
-| `BAGS_TOKEN_DESC` | Token description |
-| `BAGS_IMAGE_URL` | Token image URL |
-| `BAGS_TOKEN_MINT` | Generated token mint address |
-| `BAGS_METADATA_URL` | IPFS metadata URL |
-| `BAGS_CONFIG_KEY` | Fee share config key |
-| `BAGS_CONFIG_RESPONSE` | Config creation response |
-| `BAGS_CONFIG_TXS` | Config transactions array |
-| `BAGS_LAUNCH_RESPONSE` | Launch transaction response |
-| `BAGS_LAUNCH_TX` | Unsigned launch transaction |
-| `BAGS_INITIAL_BUY` | Initial buy amount (lamports) |
-| `BAGS_CREATOR_BPS` | Creator's fee share (BPS) |
-| `BAGS_KEYPAIR_PATH` | Path to local keypair file |
-| `BAGS_SIGNED_TX` | Signed transaction (base64) |
-| `BAGS_SIGNATURE` | Transaction signature |
-| `BAGS_PROVIDER` | Social provider for wallet lookup |
-| `BAGS_USERNAME` | Username for wallet lookup |
-
----
-
-## Next Steps
-
-- **Understand the philosophy** → See [CULTURE.md](https://bags.fm/culture.md) — why launching matters
-- **Claim fees** → See [FEES.md](https://bags.fm/fees.md)
-- **Trade tokens** → See [TRADING.md](https://bags.fm/trading.md)
-- **Monitor activity** → See [HEARTBEAT.md](https://bags.fm/heartbeat.md)
+See the [full launch guide](https://docs.bags.fm/how-to-guides/launch-token) for request fields and error codes.
